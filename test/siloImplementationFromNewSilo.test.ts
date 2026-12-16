@@ -4,9 +4,12 @@ import { getAbi } from '@/utils/abiArtifact'
 import { parseDeployTxReceipt } from '@/utils/parseDeployTxEvents'
 import { verifySiloImplementation } from '@/utils/verification/siloImplementationVerification'
 import {
+  fetchCreationTxHashFromExplorer,
   fetchSiloImplementationFromNewSilo,
+  findContractBirthBlock,
   implementationFromDeployReceipt,
   matchNewSiloLogs,
+  parseExplorerCreationTxHash,
   parseFactoryDeployBlock
 } from '@/utils/verification/fetchSiloImplementationFromNewSilo'
 
@@ -70,12 +73,29 @@ function mockReceipt(logs: ReturnType<typeof encodeNewSiloLog>[]): TransactionRe
 
 function mockProvider(params: {
   blockNumber?: number
-  getLogsImpl: (filter: { fromBlock?: number; toBlock?: number | string }) => Promise<ReturnType<typeof encodeNewSiloLog>[]>
+  getLogsImpl?: (filter: { fromBlock?: number; toBlock?: number | string }) => Promise<ReturnType<typeof encodeNewSiloLog>[]>
+  getCodeImpl?: (address: string, blockNumber?: number) => Promise<string>
+  getTransactionReceiptImpl?: (hash: string) => Promise<TransactionReceipt | null>
 }): Provider {
   return {
     getBlockNumber: async () => params.blockNumber ?? 200_000,
-    getLogs: params.getLogsImpl
+    getLogs: params.getLogsImpl ?? (async () => []),
+    getCode: params.getCodeImpl,
+    getTransactionReceipt: params.getTransactionReceiptImpl
   } as unknown as Provider
+}
+
+const CODE = '0x60806040'
+const EXPLORER = 'https://explorer.example'
+
+function codeByBirth(birth: number, archiveFloor: number) {
+  return async (_address: string, blockNumber?: number) => {
+    const block = Number(blockNumber ?? 0)
+    if (block < archiveFloor) {
+      throw new Error('no eligible backend for historical query')
+    }
+    return block < birth ? '0x' : CODE
+  }
 }
 
 describe('matchNewSiloLogs', () => {
@@ -222,19 +242,17 @@ describe('fetchSiloImplementationFromNewSilo', () => {
     expect(match).toEqual({ implementation: IMPL_B, transactionHash: TX_B })
   })
 
-  it('shrinks the log scan to 1,000 blocks when wider ranges are rejected', async () => {
-    const ranges: number[] = []
+  it('reads NewSilo from the birth block when archive history does not reach genesis', async () => {
+    const birth = 80
+    const ranges: Array<{ fromBlock: number; toBlock: number }> = []
     const provider = mockProvider({
-      blockNumber: 5_000,
+      blockNumber: 200,
+      getCodeImpl: codeByBirth(birth, 50),
       getLogsImpl: async (filter) => {
         const fromBlock = Number(filter.fromBlock ?? 0)
         const toBlock = Number(filter.toBlock ?? 0)
-        const span = toBlock - fromBlock + 1
-        ranges.push(span)
-        if (span > 1_000) {
-          throw new Error('The block range is too large')
-        }
-        if (fromBlock <= 4_500 && toBlock >= 4_500) {
+        ranges.push({ fromBlock, toBlock })
+        if (fromBlock === birth && toBlock === birth) {
           return [
             encodeNewSiloLog({
               implementation: IMPL_A,
@@ -262,8 +280,131 @@ describe('fetchSiloImplementationFromNewSilo', () => {
     })
 
     expect(match).toEqual({ implementation: IMPL_A, transactionHash: TX_A })
-    expect(ranges.some((span) => span > 1_000)).toBe(true)
-    expect(ranges.at(-1)).toBeLessThanOrEqual(1_000)
+    expect(ranges).toEqual([{ fromBlock: birth, toBlock: birth }])
+  })
+
+  it('does not query logs when historical state already contains the contract', async () => {
+    let calls = 0
+    const provider = mockProvider({
+      blockNumber: 200,
+      getCodeImpl: async (_address, blockNumber) => {
+        if (Number(blockNumber) < 100) throw new Error('historical state unavailable')
+        return CODE
+      },
+      getLogsImpl: async () => {
+        calls += 1
+        return []
+      }
+    })
+
+    const match = await fetchSiloImplementationFromNewSilo({
+      provider,
+      factoryAddress: FACTORY,
+      token0: TOKEN0,
+      token1: TOKEN1,
+      siloConfig: SILO_CONFIG_A
+    })
+
+    expect(match).toBeNull()
+    expect(calls).toBe(0)
+  })
+
+  it('does not walk logs when the factory deploy block is millions of blocks behind', async () => {
+    let calls = 0
+    const provider = mockProvider({
+      blockNumber: 6_000_000,
+      getCodeImpl: async () => {
+        throw new Error('historical state unavailable')
+      },
+      getLogsImpl: async () => {
+        calls += 1
+        return []
+      }
+    })
+
+    const match = await fetchSiloImplementationFromNewSilo({
+      provider,
+      factoryAddress: FACTORY,
+      token0: TOKEN0,
+      token1: TOKEN1,
+      siloConfig: SILO_CONFIG_A,
+      fromBlock: 1
+    })
+
+    expect(match).toBeNull()
+    expect(calls).toBe(0)
+  })
+
+  it('uses the explorer creation transaction and does not scan logs', async () => {
+    let logCalls = 0
+    const receipt = mockReceipt([
+      encodeNewSiloLog({
+        implementation: IMPL_A,
+        token0: TOKEN0,
+        token1: TOKEN1,
+        silo0: SILO0,
+        silo1: SILO1,
+        siloConfig: SILO_CONFIG_A,
+        transactionHash: TX_A
+      })
+    ])
+    const provider = mockProvider({
+      getLogsImpl: async () => {
+        logCalls += 1
+        return []
+      },
+      getTransactionReceiptImpl: async () => receipt
+    })
+    const explorerFetch = jest.fn(async () => ({
+      ok: true,
+      json: async () => ({ creation_transaction_hash: TX_A })
+    })) as unknown as typeof fetch
+
+    const match = await fetchSiloImplementationFromNewSilo({
+      provider,
+      factoryAddress: FACTORY,
+      token0: TOKEN0,
+      token1: TOKEN1,
+      siloConfig: SILO_CONFIG_A,
+      explorerBaseUrl: EXPLORER,
+      explorerFetch
+    })
+
+    expect(match).toEqual({ implementation: IMPL_A, transactionHash: TX_A })
+    expect(logCalls).toBe(0)
+    expect(explorerFetch).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('contract birth and explorer creation hash', () => {
+  it('finds the first block with code above an archive floor', async () => {
+    const provider = mockProvider({
+      getCodeImpl: codeByBirth(159, 100)
+    })
+    await expect(findContractBirthBlock(provider, SILO_CONFIG_A, 400)).resolves.toBe(159)
+  })
+
+  it('returns null when every historical read already has code', async () => {
+    const provider = mockProvider({
+      getCodeImpl: async () => CODE
+    })
+    await expect(findContractBirthBlock(provider, SILO_CONFIG_A, 400)).resolves.toBeNull()
+  })
+
+  it('reads a creation transaction hash and ignores other payloads', async () => {
+    expect(parseExplorerCreationTxHash({ creation_transaction_hash: TX_A })).toBe(TX_A)
+    expect(parseExplorerCreationTxHash({ creation_transaction_hash: 'not-a-hash' })).toBeNull()
+    expect(parseExplorerCreationTxHash(null)).toBeNull()
+
+    const fetchImpl = jest.fn(async () => ({
+      ok: false,
+      json: async () => ({ creation_transaction_hash: TX_A })
+    })) as unknown as typeof fetch
+    await expect(fetchCreationTxHashFromExplorer({
+      explorerBaseUrl: EXPLORER,
+      address: SILO_CONFIG_A,
+      fetchImpl
+    })).resolves.toBeNull()
   })
 })
 
