@@ -265,6 +265,36 @@ describe('fetchSiloImplementationFromNewSilo', () => {
     expect(ranges.some((span) => span > 1_000)).toBe(true)
     expect(ranges.at(-1)).toBeLessThanOrEqual(1_000)
   })
+
+  it('stops an unknown-deploy lookback instead of walking millions of capped windows', async () => {
+    let calls = 0
+    const provider = mockProvider({
+      blockNumber: 6_000_000,
+      getLogsImpl: async (filter) => {
+        calls += 1
+        const fromBlock = Number(filter.fromBlock ?? 0)
+        const toBlock = Number(filter.toBlock ?? 0)
+        const distance = toBlock - fromBlock
+        if (distance > 10_000) {
+          throw new Error('maximum [from, to] blocks distance: 10000')
+        }
+        return []
+      }
+    })
+
+    const match = await fetchSiloImplementationFromNewSilo({
+      provider,
+      factoryAddress: FACTORY,
+      token0: TOKEN0,
+      token1: TOKEN1,
+      siloConfig: SILO_CONFIG_A,
+      silo0: SILO0,
+      silo1: SILO1
+    })
+
+    expect(match).toBeNull()
+    expect(calls).toBeLessThan(40)
+  })
 })
 
 describe('verifySiloImplementation', () => {

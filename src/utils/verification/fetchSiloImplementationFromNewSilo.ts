@@ -14,6 +14,26 @@ const NEW_SILO_TOPIC = newSiloEvent.topicHash
 const LOG_CHUNK_SIZES = [50_000, 10_000, 2_000, 1_000] as const
 /** When factory deploy block is unknown, do not scan the entire chain. */
 const MAX_LOOKBACK_BLOCKS = 6_000_000
+/** Injective caps eth_getLogs at 10,000 blocks, so a 6M lookback is hundreds of serial calls. */
+const MAX_UNKNOWN_LOOKBACK_CHUNKS = 20
+const GET_LOGS_TIMEOUT_MS = 8_000
+
+async function getLogsWithTimeout(
+  provider: ethers.Provider,
+  filter: ethers.Filter
+): Promise<ethers.Log[]> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      provider.getLogs(filter),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('eth_getLogs timed out')), GET_LOGS_TIMEOUT_MS)
+      })
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
 
 export interface NewSiloImplementationMatch {
   implementation: string
@@ -182,7 +202,7 @@ export async function fetchSiloImplementationFromNewSilo(params: {
   const factoryAddress = ethers.getAddress(params.factoryAddress)
 
   try {
-    const logs = await params.provider.getLogs({
+    const logs = await getLogsWithTimeout(params.provider, {
       address: factoryAddress,
       fromBlock: lowerBound,
       toBlock: latest,
@@ -197,11 +217,12 @@ export async function fetchSiloImplementationFromNewSilo(params: {
 
   let chunkSize: number = LOG_CHUNK_SIZES[0]
   let toBlock = latest
+  let unknownChunks = 0
 
   while (toBlock >= lowerBound) {
     const fromBlock = Math.max(lowerBound, toBlock - chunkSize + 1)
     try {
-      const logs = await params.provider.getLogs({
+      const logs = await getLogsWithTimeout(params.provider, {
         address: factoryAddress,
         fromBlock,
         toBlock,
@@ -211,6 +232,12 @@ export async function fetchSiloImplementationFromNewSilo(params: {
       if (match) return match
       if (fromBlock <= lowerBound) break
       toBlock = fromBlock - 1
+      if (requestedFrom == null) {
+        unknownChunks += 1
+        if (unknownChunks >= MAX_UNKNOWN_LOOKBACK_CHUNKS) {
+          return null
+        }
+      }
     } catch (err) {
       const nextSize = LOG_CHUNK_SIZES.find((size) => size < chunkSize)
       if (nextSize == null) {

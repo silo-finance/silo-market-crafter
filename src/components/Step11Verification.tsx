@@ -834,6 +834,8 @@ export default function Step11Verification() {
       const marketConfig = await fetchMarketConfig(provider, siloConfigAddress)
       if (!isMountedRef.current) return
       setConfig(marketConfig)
+      // Factory card renders from config alone. The NewSilo log walk must not keep the tree behind the spinner.
+      setLoading(false)
 
       if (!implementationMatch) {
         const factoryAddress = marketConfig.silo0.factory
