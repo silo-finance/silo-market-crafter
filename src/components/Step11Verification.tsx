@@ -16,7 +16,8 @@ import { verifySiloAddresses } from '@/utils/verification/siloAddressVerificatio
 import { verifySiloImplementation } from '@/utils/verification/siloImplementationVerification'
 import {
   fetchFactoryDeployFromBlock,
-  fetchSiloImplementationFromNewSilo
+  fetchSiloImplementationFromNewSilo,
+  implementationFromDeployReceipt
 } from '@/utils/verification/fetchSiloImplementationFromNewSilo'
 import { verifyAddressInJson } from '@/utils/verification/addressInJsonVerification'
 import { detectSiloConfigNetwork } from '@/utils/verification/siloConfigNetworkDetection'
@@ -87,6 +88,11 @@ export default function Step11Verification() {
   const [implementationFromRepo, setImplementationFromRepo] = useState<{ address: string; version: string; description?: string } | null>(null)
   const [implementationVerified, setImplementationVerified] = useState<boolean | null>(null)
   const [implementationLookupFailed, setImplementationLookupFailed] = useState(false)
+  const [implementationLookupPending, setImplementationLookupPending] = useState(false)
+  const [deploymentTxInput, setDeploymentTxInput] = useState('')
+  const [deploymentTxError, setDeploymentTxError] = useState<string | null>(null)
+  const [deploymentTxLoading, setDeploymentTxLoading] = useState(false)
+  const implementationLookupIdRef = useRef(0)
   const [hookOwnerVerification, setHookOwnerVerification] = useState<{ onChainOwner: string | null; wizardOwner: string | null; isInAddressesJson: boolean | null }>({
     onChainOwner: null,
     wizardOwner: null,
@@ -643,6 +649,13 @@ export default function Step11Verification() {
     setImplementationFromRepo(null)
     setImplementationVerified(null)
     setImplementationLookupFailed(false)
+    setImplementationLookupPending(false)
+    setDeploymentTxInput('')
+    setDeploymentTxError(null)
+    setDeploymentTxLoading(false)
+    const requestId = ++implementationLookupIdRef.current
+    const isCurrentRequest = () =>
+      isMountedRef.current && implementationLookupIdRef.current === requestId
 
     let chainIdForCatch: string | undefined
     let failedAddressForCatch: string | undefined
@@ -832,10 +845,15 @@ export default function Step11Verification() {
       )
 
       const marketConfig = await fetchMarketConfig(provider, siloConfigAddress)
-      if (!isMountedRef.current) return
+      if (!isCurrentRequest()) return
       setConfig(marketConfig)
+      // Factory card renders from config alone. Implementation lookup must not keep the tree behind the spinner.
+      setLoading(false)
 
       if (!implementationMatch) {
+        if (!isCurrentRequest()) return
+        setImplementationLookupPending(true)
+        setImplementationLookupFailed(false)
         const factoryAddress = marketConfig.silo0.factory
         if (factoryAddress && ethers.isAddress(factoryAddress)) {
           const chainName = getChainName(network.chainId.toString())
@@ -843,6 +861,7 @@ export default function Step11Verification() {
             chainName,
             factoryAddress
           })
+          if (!isCurrentRequest()) return
           implementationMatch = await fetchSiloImplementationFromNewSilo({
             provider,
             receipt: deployReceipt,
@@ -852,11 +871,15 @@ export default function Step11Verification() {
             siloConfig: marketConfig.siloConfig,
             silo0: marketConfig.silo0.silo,
             silo1: marketConfig.silo1.silo,
-            fromBlock
+            fromBlock,
+            explorerBaseUrl: getExplorerBaseUrl(network.chainId.toString())
           })
         }
+        if (!isCurrentRequest()) return
+        setImplementationLookupPending(false)
       }
 
+      if (!isCurrentRequest()) return
       if (implementationMatch?.implementation) {
         setImplementationFromEvent(implementationMatch.implementation)
         if (!isTxHash && implementationMatch.transactionHash) {
@@ -869,7 +892,7 @@ export default function Step11Verification() {
       }
       setInput(isTxHash ? value.trim() : value.trim())
       // Keep standalone verification URL shareable and reproducible. Never update URL after user left (e.g. Reset).
-      if (!isMountedRef.current) return
+      if (!isCurrentRequest()) return
       const trimmed = value.trim()
       updateVerificationUrl({
         txHash: isTxHash ? trimmed : undefined,
@@ -1064,7 +1087,7 @@ export default function Step11Verification() {
         setIrmConfigHistory({ silo0: null, silo1: null })
       }
     } catch (e) {
-      if (!isMountedRef.current) return
+      if (!isCurrentRequest()) return
       const msg = e instanceof Error ? e.message : String(e)
       const friendly =
         msg.includes('CALL_EXCEPTION') || msg.includes('execution reverted')
@@ -1102,7 +1125,10 @@ export default function Step11Verification() {
         }
       }
     } finally {
-      if (isMountedRef.current) setLoading(false)
+      if (isCurrentRequest()) {
+        setLoading(false)
+        setImplementationLookupPending(false)
+      }
     }
   }, [
     siloLensAddress,
@@ -1288,7 +1314,72 @@ export default function Step11Verification() {
     setImplementationFromRepo(null)
     setImplementationVerified(null)
     setImplementationLookupFailed(false)
+    setImplementationLookupPending(false)
+    setDeploymentTxInput('')
+    setDeploymentTxError(null)
+    setDeploymentTxLoading(false)
+    implementationLookupIdRef.current += 1
     updateVerificationUrl({})
+  }
+
+  const handleDeploymentTxSubmit = async (event: React.FormEvent) => {
+    event.preventDefault()
+    const hash = deploymentTxInput.trim()
+    if (!/^0x[0-9a-fA-F]{64}$/.test(hash)) {
+      setDeploymentTxError('Enter the deployment transaction hash.')
+      return
+    }
+    if (!window.ethereum) {
+      setDeploymentTxError('Wallet not available. Please connect MetaMask.')
+      return
+    }
+
+    const requestId = ++implementationLookupIdRef.current
+    const isCurrentRequest = () =>
+      isMountedRef.current && implementationLookupIdRef.current === requestId
+    setDeploymentTxLoading(true)
+    setDeploymentTxError(null)
+    setImplementationLookupPending(true)
+    try {
+      const provider = new ethers.BrowserProvider(window.ethereum)
+      const receipt = await provider.getTransactionReceipt(hash)
+      if (!isCurrentRequest()) return
+      if (!receipt) {
+        setDeploymentTxError('Transaction not found on the current network.')
+        return
+      }
+      if (receipt.status !== 1) {
+        setDeploymentTxError('Transaction failed or is not yet confirmed.')
+        return
+      }
+      const parsed = parseDeployTxReceipt(receipt)
+      if (
+        config?.siloConfig &&
+        parsed.siloConfig &&
+        ethers.getAddress(parsed.siloConfig) !== ethers.getAddress(config.siloConfig)
+      ) {
+        setDeploymentTxError('This transaction does not create the loaded Silo Config.')
+        return
+      }
+      const match = implementationFromDeployReceipt(receipt)
+      if (!match) {
+        setDeploymentTxError('NewSilo event was not found in this transaction.')
+        return
+      }
+      setImplementationFromEvent(match.implementation)
+      setTxHash(match.transactionHash ?? hash)
+      setImplementationLookupFailed(false)
+      setDeploymentTxInput('')
+    } catch (error) {
+      if (!isCurrentRequest()) return
+      const message = error instanceof Error ? error.message : String(error)
+      setDeploymentTxError(message)
+    } finally {
+      if (isCurrentRequest()) {
+        setDeploymentTxLoading(false)
+        setImplementationLookupPending(false)
+      }
+    }
   }
 
   const handleCompareSubmit = useCallback(async () => {
@@ -1545,11 +1636,52 @@ export default function Step11Verification() {
         </div>
       )}
 
-      {config && implementationLookupFailed && !implementationFromEvent && (
+      {config && implementationLookupPending && !implementationFromEvent && (
+        <div className="silo-panel p-4 mb-6">
+          <p className="silo-text-soft text-sm">
+            Reading the Silo implementation from the deployment transaction…
+          </p>
+        </div>
+      )}
+
+      {config && implementationLookupFailed && !implementationFromEvent && !implementationLookupPending && (
         <div className="bg-red-900/50 border border-red-500 rounded-lg p-4 mb-6">
           <p className="text-red-400">
             Silo implementation address could not be read from the NewSilo factory event.
           </p>
+          <form onSubmit={handleDeploymentTxSubmit} className="mt-3">
+            <label htmlFor="deployment-tx" className="block text-sm font-medium text-red-200 mb-2">
+              Deployment transaction hash
+            </label>
+            <p className="text-xs text-red-200/80 mb-2">
+              Paste the market deployment transaction hash to read the NewSilo event.
+            </p>
+            <div className="flex gap-2 items-center">
+              <input
+                id="deployment-tx"
+                type="text"
+                value={deploymentTxInput}
+                onChange={(event) => {
+                  setDeploymentTxInput(event.target.value)
+                  setDeploymentTxError(null)
+                }}
+                placeholder="0x…"
+                className={`flex-1 min-w-0 ${wizardMonoInputClass}`}
+              />
+              <Button
+                type="submit"
+                disabled={deploymentTxLoading || !deploymentTxInput.trim()}
+                variant="primary"
+                size="mdWide"
+                className="shrink-0"
+              >
+                {deploymentTxLoading ? 'Checking...' : 'Check transaction'}
+              </Button>
+            </div>
+            {deploymentTxError && (
+              <p className="text-red-300 text-sm mt-2">{deploymentTxError}</p>
+            )}
+          </form>
         </div>
       )}
 

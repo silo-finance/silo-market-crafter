@@ -19,7 +19,7 @@ Each verification function is in its own file:
 - `addressVerification.ts` - **Base function** for verifying addresses match wizard configuration (used for Hook Owner, IRM Owner, Token addresses, etc.)
 - `siloAddressVerification.ts` - Verifies silo addresses exist in Silo Factory
 - `siloImplementationVerification.ts` - Verifies implementation address matches repository
-- `fetchSiloImplementationFromNewSilo.ts` - Reads Silo implementation from the factory `NewSilo` event (deploy receipt or factory log query)
+- `fetchSiloImplementationFromNewSilo.ts` - Reads Silo implementation from the factory `NewSilo` event (deploy receipt, explorer creation transaction, or the contract birth block)
 - `addressInJsonVerification.ts` - Verifies addresses exist in repository JSON (always performed, independent of wizard data)
 - `highValueVerification.ts` - **Global function** for checking if values are unexpectedly high (> 5%)
 
@@ -130,7 +130,8 @@ This check is always performed. It uses the implementation actually emitted by `
 Reads the Silo implementation used at market creation from the factory `NewSilo` event.
 
 - Prefer a deploy transaction receipt when the user provided a tx hash
-- Otherwise query `NewSilo` on the on-chain factory (`silo.factory()`), filtered by `token0` + `token1`, and match `siloConfig` (or silo0/silo1)
+- Otherwise try the chain explorer's creation transaction, then the SiloConfig birth block via `eth_getCode`, and read `NewSilo` from that one block
+- A known factory deploy block is queried only when it is within a single `eth_getLogs` window
 - Returns `{ implementation, transactionHash }` or `null` when the event cannot be found
 
 ### `verifyAddressInJson(address: string, chainId: string): Promise<boolean>`

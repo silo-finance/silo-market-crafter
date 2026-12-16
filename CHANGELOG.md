@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.3] - 2026-12-16
+### Fixed
+- Show Verify Market configuration immediately and read the Silo implementation from the deployment transaction on every supported network, falling back to a pasted transaction hash when history is unavailable.
+
 ## [0.41.2] - 2026-09-30
 ### Fixed
 - shrink NewSilo factory log queries to 1,000 blocks so Pacific Mainnet verification can read the Silo implementation
