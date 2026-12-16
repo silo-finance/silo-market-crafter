@@ -10,13 +10,34 @@ if (!newSiloEvent) {
 }
 const NEW_SILO_TOPIC = newSiloEvent.topicHash
 
-/** Wallet RPCs cap eth_getLogs range; shrink on failure. Pharos allows at most 1,000 blocks. */
-const LOG_CHUNK_SIZES = [50_000, 10_000, 2_000, 1_000] as const
-/** When factory deploy block is unknown, do not scan the entire chain. */
-const MAX_LOOKBACK_BLOCKS = 6_000_000
-/** Injective caps eth_getLogs at 10,000 blocks, so a 6M lookback is hundreds of serial calls. */
-const MAX_UNKNOWN_LOOKBACK_CHUNKS = 20
+/**
+ * Tightest eth_getLogs window among supported networks (Pacific Mainnet allows 1,000).
+ * A known factory deploy block is queried in one shot only inside this span.
+ */
+const MAX_SINGLE_GET_LOGS_SPAN = 1_000
 const GET_LOGS_TIMEOUT_MS = 8_000
+const EXPLORER_TIMEOUT_MS = 4_000
+/** log2 of any realistic chain height, plus the empty/code confirmation reads. */
+const MAX_BIRTH_PROBES = 64
+
+const TX_HASH_PATTERN = /^0x[0-9a-fA-F]{64}$/
+
+export interface NewSiloImplementationMatch {
+  implementation: string
+  transactionHash: string | null
+}
+
+export interface MarketNewSiloFilter {
+  siloConfig: string
+  silo0?: string
+  silo1?: string
+}
+
+type DecodableLog = Pick<ethers.Log, 'topics' | 'data'> & {
+  transactionHash?: string | null
+}
+
+type CodeProbe = 'code' | 'empty' | 'unavailable'
 
 async function getLogsWithTimeout(
   provider: ethers.Provider,
@@ -35,19 +56,38 @@ async function getLogsWithTimeout(
   }
 }
 
-export interface NewSiloImplementationMatch {
-  implementation: string
-  transactionHash: string | null
+async function getReceiptWithTimeout(
+  provider: ethers.Provider,
+  hash: string
+): Promise<ethers.TransactionReceipt | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      provider.getTransactionReceipt(hash),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('eth_getTransactionReceipt timed out')), GET_LOGS_TIMEOUT_MS)
+      })
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
 }
 
-export interface MarketNewSiloFilter {
-  siloConfig: string
-  silo0?: string
-  silo1?: string
+function isEmptyCode(code: string | null | undefined): boolean {
+  return code == null || code === '0x' || code === '0x0'
 }
 
-type DecodableLog = Pick<ethers.Log, 'topics' | 'data'> & {
-  transactionHash?: string | null
+async function probeContractCode(
+  provider: ethers.Provider,
+  address: string,
+  blockNumber: number
+): Promise<CodeProbe> {
+  try {
+    const code = await provider.getCode(address, blockNumber)
+    return isEmptyCode(code) ? 'empty' : 'code'
+  } catch {
+    return 'unavailable'
+  }
 }
 
 /**
@@ -55,7 +95,7 @@ type DecodableLog = Pick<ethers.Log, 'topics' | 'data'> & {
  * so siloConfig (then silo0/silo1) is the discriminator.
  */
 export function matchNewSiloLogs(
-  logs: DecodableLog[],
+  logs: readonly DecodableLog[],
   filter: MarketNewSiloFilter
 ): NewSiloImplementationMatch | null {
   const siloConfig = filter.siloConfig.toLowerCase()
@@ -152,6 +192,77 @@ export async function fetchFactoryDeployFromBlock(params: {
   }
 }
 
+export function parseExplorerCreationTxHash(payload: unknown): string | null {
+  if (!payload || typeof payload !== 'object') return null
+  const hash = (payload as { creation_transaction_hash?: unknown }).creation_transaction_hash
+  if (typeof hash !== 'string' || !TX_HASH_PATTERN.test(hash)) return null
+  return hash
+}
+
+/**
+ * Blockscout-style creation lookup. No API key. Explorers that do not speak this
+ * API, or that block the browser, return null and the caller continues.
+ */
+export async function fetchCreationTxHashFromExplorer(params: {
+  explorerBaseUrl: string
+  address: string
+  fetchImpl?: typeof fetch
+}): Promise<string | null> {
+  const base = params.explorerBaseUrl.trim().replace(/\/+$/, '')
+  if (!base || !ethers.isAddress(params.address)) return null
+
+  const fetchImpl = params.fetchImpl ?? fetch
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), EXPLORER_TIMEOUT_MS)
+  try {
+    const response = await fetchImpl(
+      `${base}/api/v2/addresses/${ethers.getAddress(params.address)}`,
+      { signal: controller.signal, headers: { accept: 'application/json' } }
+    )
+    if (!response.ok) return null
+    return parseExplorerCreationTxHash(await response.json())
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * First block that contains this contract.
+ * Returns null when the node has no historical state, ignores block tags, or the
+ * archive window already contains the code (deploy is older than retained state).
+ */
+export async function findContractBirthBlock(
+  provider: ethers.Provider,
+  address: string,
+  latestBlock?: number
+): Promise<number | null> {
+  if (!ethers.isAddress(address)) return null
+  const latest = latestBlock ?? await provider.getBlockNumber()
+  if (!Number.isFinite(latest) || latest < 1) return null
+
+  const atTip = await probeContractCode(provider, address, latest)
+  if (atTip !== 'code') return null
+
+  let left = 0
+  let right = latest
+  let probes = 0
+  while (left + 1 < right && probes < MAX_BIRTH_PROBES) {
+    const mid = Math.floor((left + right) / 2)
+    probes += 1
+    const code = await probeContractCode(provider, address, mid)
+    if (code === 'code') right = mid
+    else left = mid
+  }
+
+  if (right < 1) return null
+  const atBirth = await probeContractCode(provider, address, right)
+  const beforeBirth = await probeContractCode(provider, address, right - 1)
+  if (atBirth === 'code' && beforeBirth === 'empty') return right
+  return null
+}
+
 function newSiloTopics(token0: string, token1: string): (string | null)[] {
   return [
     NEW_SILO_TOPIC,
@@ -159,6 +270,31 @@ function newSiloTopics(token0: string, token1: string): (string | null)[] {
     ethers.zeroPadValue(ethers.getAddress(token0), 32),
     ethers.zeroPadValue(ethers.getAddress(token1), 32)
   ]
+}
+
+function marketFilter(params: {
+  siloConfig: string
+  silo0?: string
+  silo1?: string
+}): MarketNewSiloFilter {
+  return {
+    siloConfig: params.siloConfig,
+    silo0: params.silo0,
+    silo1: params.silo1
+  }
+}
+
+async function implementationFromCreationReceipt(
+  receipt: ethers.TransactionReceipt,
+  filter: MarketNewSiloFilter
+): Promise<NewSiloImplementationMatch | null> {
+  if (receipt.status !== 1) return null
+  const match = matchNewSiloLogs(receipt.logs, filter)
+  if (!match) return null
+  return {
+    implementation: match.implementation,
+    transactionHash: match.transactionHash ?? receipt.hash ?? null
+  }
 }
 
 export async function fetchSiloImplementationFromNewSilo(params: {
@@ -171,6 +307,8 @@ export async function fetchSiloImplementationFromNewSilo(params: {
   silo0?: string
   silo1?: string
   fromBlock?: number | null
+  explorerBaseUrl?: string | null
+  explorerFetch?: typeof fetch
 }): Promise<NewSiloImplementationMatch | null> {
   if (params.receipt) {
     const fromReceipt = implementationFromDeployReceipt(params.receipt)
@@ -186,67 +324,61 @@ export async function fetchSiloImplementationFromNewSilo(params: {
     return null
   }
 
+  const filter = marketFilter(params)
+  const factoryAddress = ethers.getAddress(params.factoryAddress)
+
+  if (params.explorerBaseUrl) {
+    const creationTx = await fetchCreationTxHashFromExplorer({
+      explorerBaseUrl: params.explorerBaseUrl,
+      address: params.siloConfig,
+      fetchImpl: params.explorerFetch
+    })
+    if (creationTx) {
+      try {
+        const receipt = await getReceiptWithTimeout(params.provider, creationTx)
+        if (receipt) {
+          const fromCreation = await implementationFromCreationReceipt(receipt, filter)
+          if (fromCreation) return fromCreation
+        }
+      } catch {
+        // Receipt lookup failed; try the birth block next.
+      }
+    }
+  }
+
   const latest = await params.provider.getBlockNumber()
+  const birthBlock = await findContractBirthBlock(params.provider, params.siloConfig, latest)
+  if (birthBlock != null) {
+    try {
+      const logs = await getLogsWithTimeout(params.provider, {
+        address: factoryAddress,
+        fromBlock: birthBlock,
+        toBlock: birthBlock,
+        topics: [NEW_SILO_TOPIC]
+      })
+      const match = matchNewSiloLogs(logs, filter)
+      if (match) return match
+    } catch (err) {
+      console.warn('Failed to query NewSilo logs at contract birth block:', err)
+    }
+  }
+
   const requestedFrom =
     params.fromBlock != null && params.fromBlock >= 0 ? Math.floor(params.fromBlock) : null
-  const lowerBound = requestedFrom != null
-    ? requestedFrom
-    : Math.max(0, latest - MAX_LOOKBACK_BLOCKS)
-
-  const topics = newSiloTopics(params.token0, params.token1)
-  const filter: MarketNewSiloFilter = {
-    siloConfig: params.siloConfig,
-    silo0: params.silo0,
-    silo1: params.silo1
-  }
-  const factoryAddress = ethers.getAddress(params.factoryAddress)
+  if (requestedFrom == null || requestedFrom > latest) return null
+  const span = latest - requestedFrom + 1
+  if (span > MAX_SINGLE_GET_LOGS_SPAN) return null
 
   try {
     const logs = await getLogsWithTimeout(params.provider, {
       address: factoryAddress,
-      fromBlock: lowerBound,
+      fromBlock: requestedFrom,
       toBlock: latest,
-      topics
+      topics: newSiloTopics(params.token0, params.token1)
     })
-    const match = matchNewSiloLogs(logs, filter)
-    if (match) return match
-    if (requestedFrom != null) return null
-  } catch {
-    // Range too wide for this RPC; scan backwards in shrinking chunks.
+    return matchNewSiloLogs(logs, filter)
+  } catch (err) {
+    console.warn('Failed to query NewSilo logs:', err)
+    return null
   }
-
-  let chunkSize: number = LOG_CHUNK_SIZES[0]
-  let toBlock = latest
-  let unknownChunks = 0
-
-  while (toBlock >= lowerBound) {
-    const fromBlock = Math.max(lowerBound, toBlock - chunkSize + 1)
-    try {
-      const logs = await getLogsWithTimeout(params.provider, {
-        address: factoryAddress,
-        fromBlock,
-        toBlock,
-        topics
-      })
-      const match = matchNewSiloLogs(logs, filter)
-      if (match) return match
-      if (fromBlock <= lowerBound) break
-      toBlock = fromBlock - 1
-      if (requestedFrom == null) {
-        unknownChunks += 1
-        if (unknownChunks >= MAX_UNKNOWN_LOOKBACK_CHUNKS) {
-          return null
-        }
-      }
-    } catch (err) {
-      const nextSize = LOG_CHUNK_SIZES.find((size) => size < chunkSize)
-      if (nextSize == null) {
-        console.warn('Failed to query NewSilo logs:', err)
-        return null
-      }
-      chunkSize = nextSize
-    }
-  }
-
-  return null
 }
