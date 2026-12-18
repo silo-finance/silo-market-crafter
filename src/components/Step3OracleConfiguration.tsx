@@ -16,6 +16,11 @@ import {
 } from '@/contexts/WizardContext'
 import { getChainName, getExplorerAddressUrl, getExplorerTxUrl } from '@/utils/networks'
 import { fetchSiloLensVersionsWithCache } from '@/utils/siloLensVersions'
+import {
+  CUSTOM_METHOD_PRICE_DECIMALS_DEFAULT,
+  CUSTOM_METHOD_PRICE_DECIMALS_MIN,
+  maxPriceDecimalsForCustomMethodVersion
+} from '@/utils/customMethodPriceDecimals'
 import { resolveSymbolToAddress } from '@/utils/symbolToAddress'
 import oracleScalerArtifact from '@/abis/oracle/OracleScaler.json'
 import aggregatorV3Artifact from '@/abis/oracle/AggregatorV3Interface.json'
@@ -1863,6 +1868,89 @@ function signatureToSelector(signature: string): string {
   return ethers.id(signature).slice(0, 10)
 }
 
+/** Labeled stops. 36 is omitted while the implementation cap is 18. */
+const PRICE_DECIMAL_LANDMARKS = [6, 18, 36]
+
+/** Native range thumbs sit inset from the track ends. Ticks use the same inset so 6, 18, and 36 line up with the thumb. */
+const PRICE_DECIMAL_THUMB_PX = 16
+
+function priceDecimalTickCenter(value: number, min: number, max: number): string {
+  const span = max - min
+  const ratio = span <= 0 ? 0 : (value - min) / span
+  return `calc(${ratio} * (100% - ${PRICE_DECIMAL_THUMB_PX}px) + ${PRICE_DECIMAL_THUMB_PX / 2}px)`
+}
+
+function PriceDecimalsSlider({
+  priceDecimals,
+  maxDecimals,
+  onChange
+}: {
+  priceDecimals: number | undefined
+  maxDecimals: number
+  onChange: (decimals: number) => void
+}) {
+  const minDecimals = CUSTOM_METHOD_PRICE_DECIMALS_MIN
+  const selected = priceDecimals == null || !Number.isInteger(Number(priceDecimals))
+    ? CUSTOM_METHOD_PRICE_DECIMALS_DEFAULT
+    : Number(priceDecimals)
+  const thumb = Math.min(Math.max(selected, minDecimals), maxDecimals)
+  const ticks = Array.from({ length: maxDecimals - minDecimals + 1 }, (_, index) => minDecimals + index)
+  const labeled = new Set([minDecimals, maxDecimals, ...PRICE_DECIMAL_LANDMARKS.filter(value => value >= minDecimals && value <= maxDecimals)])
+
+  return (
+    <div className="space-y-2">
+      <div className="flex items-baseline justify-between gap-3">
+        <h4 className="text-sm font-semibold silo-text-main tracking-wide">Price decimals</h4>
+        <span className="text-sm font-medium text-[var(--silo-text)] tabular-nums">
+          {thumb}
+        </span>
+      </div>
+      <p className="text-xs text-gray-400">
+        Slide to choose decimals for the raw returned value. The displayed price is reformatted from the value already fetched.
+      </p>
+      <div>
+        <input
+          type="range"
+          min={minDecimals}
+          max={maxDecimals}
+          step={1}
+          value={thumb}
+          onChange={(e) => {
+            const decimals = Number(e.target.value)
+            if (!Number.isInteger(decimals)) return
+            onChange(decimals)
+          }}
+          aria-label="Price decimals"
+          className="w-full accent-[var(--silo-accent)]"
+        />
+        <div className="relative h-7" aria-hidden="true">
+          {ticks.map(value => {
+            const isLabeled = labeled.has(value)
+            return (
+              <div
+                key={value}
+                className="absolute top-0 flex -translate-x-1/2 flex-col items-center"
+                style={{ left: priceDecimalTickCenter(value, minDecimals, maxDecimals) }}
+              >
+                <span
+                  className={`block ${
+                    isLabeled
+                      ? 'h-3 w-0.5 bg-[var(--silo-text)]'
+                      : 'h-1.5 w-px bg-[var(--silo-text-faint)]'
+                  }`}
+                />
+                {isLabeled && (
+                  <span className="mt-0.5 text-[11px] leading-none font-medium text-[var(--silo-text-soft)] tabular-nums">{value}</span>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      </div>
+    </div>
+  )
+}
+
 interface CustomMethodOracleSectionProps {
   baseTokenSymbol: string
   baseTokenName: string
@@ -2120,41 +2208,17 @@ function CustomMethodOracleSection({
           </p>
         </div>
 
-        <div className="space-y-2">
-          <h4 className="text-sm font-semibold silo-text-main tracking-wide">Price decimals</h4>
-          <p className="text-xs text-gray-400">Select decimals for the raw returned value to format the price.</p>
-          <div className="flex flex-wrap gap-2">
-            {Array.from({ length: 13 }).map((_, i) => {
-              const d = i + 6
-              const selected = config.priceDecimals != null && Number(config.priceDecimals) === d
-              return (
-                <button
-                  key={d}
-                  type="button"
-                  onClick={() => {
-                    setConfig(prev => ({
-                      ...prev,
-                      priceDecimals: d,
-                      formattedPrice: prev.fetchedRawPrice ? refreshFormattedPrice(prev.fetchedRawPrice, d) : ''
-                    }))
-                  }}
-                  className={`px-2.5 py-1.5 text-xs rounded border transition-colors ${
-                    selected
-                      ? 'border-[var(--silo-accent)] bg-[color-mix(in_srgb,var(--silo-accent-soft)_50%,var(--silo-surface))] text-[var(--silo-text)]'
-                      : 'border-gray-700 bg-gray-800 text-gray-300 hover:border-gray-600'
-                  }`}
-                >
-                  {d}
-                </button>
-              )
-            })}
-          </div>
-          {config.priceDecimals == null && (
-            <p className="text-xs text-yellow-300/90">
-              Decimals not selected yet.
-            </p>
-          )}
-        </div>
+        <PriceDecimalsSlider
+          priceDecimals={config.priceDecimals}
+          maxDecimals={maxPriceDecimalsForCustomMethodVersion(customMethodImplementationVersion)}
+          onChange={(decimals) => {
+            setConfig(prev => ({
+              ...prev,
+              priceDecimals: decimals,
+              formattedPrice: prev.fetchedRawPrice ? refreshFormattedPrice(prev.fetchedRawPrice, decimals) : ''
+            }))
+          }}
+        />
       </div>
 
       <div className="bg-gray-800 border border-gray-700 rounded-lg p-3 space-y-1">
@@ -3029,7 +3093,7 @@ export default function Step3OracleConfiguration() {
     methodSignature: '',
     methodInput: '',
     callSelector: '',
-    priceDecimals: undefined
+    priceDecimals: CUSTOM_METHOD_PRICE_DECIMALS_DEFAULT
   })
   const [customMethod1, setCustomMethod1] = useState<
     Partial<CustomMethodOracleConfig> & {
@@ -3046,7 +3110,7 @@ export default function Step3OracleConfiguration() {
     methodSignature: '',
     methodInput: '',
     callSelector: '',
-    priceDecimals: undefined
+    priceDecimals: CUSTOM_METHOD_PRICE_DECIMALS_DEFAULT
   })
   const [customMethod0QuoteInput, setCustomMethod0QuoteInput] = useState('')
   const [customMethod1QuoteInput, setCustomMethod1QuoteInput] = useState('')
@@ -3777,7 +3841,9 @@ export default function Step3OracleConfiguration() {
         methodSignature: cm0.methodSignature,
         methodInput: cm0.methodSignature,
         callSelector: cm0.callSelector,
-        priceDecimals: cm0.priceDecimals
+        priceDecimals: cm0.priceDecimals == null || !Number.isInteger(Number(cm0.priceDecimals))
+          ? CUSTOM_METHOD_PRICE_DECIMALS_DEFAULT
+          : Number(cm0.priceDecimals)
       }))
       setCustomMethod0QuoteInput(cm0.customQuoteTokenAddress ?? '')
     }
@@ -3793,7 +3859,9 @@ export default function Step3OracleConfiguration() {
         methodSignature: cm1.methodSignature,
         methodInput: cm1.methodSignature,
         callSelector: cm1.callSelector,
-        priceDecimals: cm1.priceDecimals
+        priceDecimals: cm1.priceDecimals == null || !Number.isInteger(Number(cm1.priceDecimals))
+          ? CUSTOM_METHOD_PRICE_DECIMALS_DEFAULT
+          : Number(cm1.priceDecimals)
       }))
       setCustomMethod1QuoteInput(cm1.customQuoteTokenAddress ?? '')
     }
@@ -4730,10 +4798,11 @@ export default function Step3OracleConfiguration() {
         errors.push(`Custom Method Oracle (Token 0): ${parsed.error}`)
       }
       const decimals = Number(customMethod0.priceDecimals)
+      const maxDecimals = maxPriceDecimalsForCustomMethodVersion(customMethodImplementationVersion)
       if (customMethod0.priceDecimals == null) {
         errors.push('Custom Method Oracle (Token 0): select price decimals.')
-      } else if (!Number.isInteger(decimals) || decimals < 6 || decimals > 18) {
-        errors.push('Custom Method Oracle (Token 0): price decimals must be an integer between 6 and 18.')
+      } else if (!Number.isInteger(decimals) || decimals < CUSTOM_METHOD_PRICE_DECIMALS_MIN || decimals > maxDecimals) {
+        errors.push(`Custom Method Oracle (Token 0): price decimals must be an integer between ${CUSTOM_METHOD_PRICE_DECIMALS_MIN} and ${maxDecimals}.`)
       }
     }
     if (wizardData.oracleType1?.type === 'customMethod') {
@@ -4754,10 +4823,11 @@ export default function Step3OracleConfiguration() {
         errors.push(`Custom Method Oracle (Token 1): ${parsed.error}`)
       }
       const decimals = Number(customMethod1.priceDecimals)
+      const maxDecimals = maxPriceDecimalsForCustomMethodVersion(customMethodImplementationVersion)
       if (customMethod1.priceDecimals == null) {
         errors.push('Custom Method Oracle (Token 1): select price decimals.')
-      } else if (!Number.isInteger(decimals) || decimals < 6 || decimals > 18) {
-        errors.push('Custom Method Oracle (Token 1): price decimals must be an integer between 6 and 18.')
+      } else if (!Number.isInteger(decimals) || decimals < CUSTOM_METHOD_PRICE_DECIMALS_MIN || decimals > maxDecimals) {
+        errors.push(`Custom Method Oracle (Token 1): price decimals must be an integer between ${CUSTOM_METHOD_PRICE_DECIMALS_MIN} and ${maxDecimals}.`)
       }
     }
     if (wizardData.oracleType0?.type === 'supraSValue') {
