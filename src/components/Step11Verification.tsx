@@ -11,7 +11,7 @@ import MarketConfigTree from '@/components/MarketConfigTree'
 import CopyButton from '@/components/CopyButton'
 import ContractInfo from '@/components/ContractInfo'
 import { VersionStatus } from '@/components/VersionStatus'
-import { fetchSiloLensVersionsWithCache } from '@/utils/siloLensVersions'
+import { fetchSiloLensVersionsWithCache, isUsableContractVersion } from '@/utils/siloLensVersions'
 import { verifySiloAddresses } from '@/utils/verification/siloAddressVerification'
 import { verifySiloImplementation } from '@/utils/verification/siloImplementationVerification'
 import {
@@ -334,6 +334,23 @@ export default function Step11Verification() {
       return
     }
 
+    let cancelled = false
+    const rememberImplementation = (
+      address: string,
+      verified: boolean,
+      description?: string
+    ) => {
+      if (cancelled) return
+      setImplementationVerified(verified)
+      // The version read can finish before this JSON lookup. Do not clear it.
+      setImplementationFromRepo(prev => {
+        const sameAddress = !!prev?.address &&
+          ethers.getAddress(prev.address) === ethers.getAddress(address)
+        const version = sameAddress && isUsableContractVersion(prev?.version) ? prev.version : ''
+        return { address, version, description }
+      })
+    }
+
     const fetchImplementation = async () => {
       const chainName = getChainName(chainId)
       
@@ -341,6 +358,7 @@ export default function Step11Verification() {
         const response = await fetch(
           `https://raw.githubusercontent.com/silo-finance/silo-contracts-v2/master/silo-core/deploy/silo/_siloImplementations.json`
         )
+        if (cancelled) return
         if (response.ok) {
           const data = await response.json()
           const chainImplementations = data[chainName] || []
@@ -358,45 +376,26 @@ export default function Step11Verification() {
             // implementationFromEvent: Implementation address from NewSilo event (on-chain)
             // repoAddress: Implementation address from repository JSON file
             const verified = verifySiloImplementation(implementationFromEvent, repoAddress)
-            
-            setImplementationFromRepo({ 
-              address: repoAddress, 
-              version: '',
-              description: matchingImpl.description
-            })
-            setImplementationVerified(verified)
+            rememberImplementation(repoAddress, verified, matchingImpl.description)
           } else {
             // If not found in repo, still show the event address but mark as not verified
             // Use centralized verification function (will return false since repoAddress is null)
             const verified = verifySiloImplementation(implementationFromEvent, null)
-            
-            setImplementationFromRepo({ 
-              address: implementationFromEvent, 
-              version: '',
-              description: undefined
-            })
-            setImplementationVerified(verified)
+            rememberImplementation(implementationFromEvent, verified)
           }
         } else {
-          setImplementationFromRepo({
-            address: implementationFromEvent,
-            version: '',
-            description: undefined
-          })
-          setImplementationVerified(false)
+          rememberImplementation(implementationFromEvent, false)
         }
       } catch (err) {
         console.warn('Failed to fetch Silo Implementation:', err)
-        setImplementationFromRepo({
-          address: implementationFromEvent,
-          version: '',
-          description: undefined
-        })
-        setImplementationVerified(false)
+        rememberImplementation(implementationFromEvent, false)
       }
     }
 
     fetchImplementation()
+    return () => {
+      cancelled = true
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chainId, implementationFromEvent])
 
@@ -413,12 +412,14 @@ export default function Step11Verification() {
     )
     if (addresses.length === 0) return
 
+    let cancelled = false
     const fetchVersions = async () => {
       const ethereum = window.ethereum
       if (!ethereum) return
       const provider = new ethers.BrowserProvider(ethereum)
 
       for (let attempt = 1; attempt <= 3; attempt++) {
+        if (cancelled) return
         try {
           const versionsByAddress = await fetchSiloLensVersionsWithCache({
             provider,
@@ -426,6 +427,7 @@ export default function Step11Verification() {
             chainId,
             addresses
           })
+          if (cancelled) return
 
           const getVersion = (address?: string) =>
             address ? versionsByAddress.get(address.toLowerCase()) ?? '' : ''
@@ -433,18 +435,20 @@ export default function Step11Verification() {
           const factoryVersion = factoryAddress ? getVersion(factoryAddress) : ''
           const implementationVersion = implementationAddress ? getVersion(implementationAddress) : ''
 
-          if (factoryAddress && factoryVersion !== '') {
+          if (factoryAddress && isUsableContractVersion(factoryVersion)) {
             setSiloFactory(prev => (prev ? { ...prev, version: factoryVersion } : null))
           }
 
-          if (implementationAddress && implementationVersion !== '') {
-            setImplementationFromRepo(prev =>
-              prev ? { ...prev, version: implementationVersion } : null
-            )
+          if (implementationAddress && isUsableContractVersion(implementationVersion)) {
+            setImplementationFromRepo(prev => ({
+              address: prev?.address ?? implementationAddress,
+              version: implementationVersion,
+              description: prev?.description
+            }))
           }
 
-          const needsFactoryRetry = !!factoryAddress && factoryVersion === ''
-          const needsImplementationRetry = !!implementationAddress && implementationVersion === ''
+          const needsFactoryRetry = !!factoryAddress && !isUsableContractVersion(factoryVersion)
+          const needsImplementationRetry = !!implementationAddress && !isUsableContractVersion(implementationVersion)
 
           if (!needsFactoryRetry && !needsImplementationRetry) return
         } catch (err) {
@@ -458,15 +462,23 @@ export default function Step11Verification() {
         }
       }
 
+      if (cancelled) return
       if (factoryAddress) {
-        setSiloFactory(prev => (prev ? { ...prev, version: '—' } : null))
+        setSiloFactory(prev => (
+          prev && !isUsableContractVersion(prev.version) ? { ...prev, version: '—' } : prev
+        ))
       }
       if (implementationAddress) {
-        setImplementationFromRepo(prev => (prev ? { ...prev, version: '—' } : null))
+        setImplementationFromRepo(prev => (
+          prev && !isUsableContractVersion(prev.version) ? { ...prev, version: '—' } : prev
+        ))
       }
     }
 
     fetchVersions()
+    return () => {
+      cancelled = true
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     implementationFromEvent,
