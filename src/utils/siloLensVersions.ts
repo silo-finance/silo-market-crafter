@@ -1,6 +1,25 @@
 import { ethers } from 'ethers'
+import versionedArtifact from '@/abis/silo/IVersioned.json'
+import { getAbi } from '@/utils/abiArtifact'
 import { getCachedVersion, setCachedVersion } from '@/utils/versionCache'
 import { buildReadMulticallCall, executeReadMulticall } from '@/utils/readMulticall'
+
+const versionedAbi = getAbi(versionedArtifact)
+
+/** Silo Lens substitutes these when VERSION() is missing or the address has no code. */
+const UNUSABLE_VERSIONS = new Set(['', 'legacy', 'not a contract', '—'])
+
+export function isUsableContractVersion(version: string | null | undefined): boolean {
+  if (version == null) return false
+  return !UNUSABLE_VERSIONS.has(version.trim().toLowerCase())
+}
+
+/** Keep a real lens string. Otherwise use VERSION()/version() read from the contract. */
+export function preferContractVersion(lensVersion: string, directVersion: string): string {
+  if (isUsableContractVersion(lensVersion)) return lensVersion
+  if (isUsableContractVersion(directVersion)) return directVersion
+  return ''
+}
 
 /**
  * Fetch contract versions from Silo Lens using bulk getVersions(address[]),
@@ -68,7 +87,6 @@ export async function fetchSiloLensVersionsWithCache({
         emptyVersionAddresses.push(toFetch[i])
         continue
       }
-      setCachedVersion(chainId, address, version)
       result.set(address, version)
     }
 
@@ -81,30 +99,80 @@ export async function fetchSiloLensVersionsWithCache({
       emptyVersionAddresses.forEach((address, idx) => {
         const normalized = address.toLowerCase()
         const version = fallbackVersions[idx] ?? ''
-        setCachedVersion(chainId, normalized, version)
         result.set(normalized, version)
       })
     }
-
-    return result
   } catch {
     // Some deployments may not support getVersions yet - fallback to per-address.
+    const individualVersions = await fetchVersionsIndividually({
+      provider,
+      lensAddress,
+      addresses: toFetch
+    })
+    toFetch.forEach((address, idx) => {
+      const version = individualVersions[idx]
+      if (version == null) return
+      result.set(address.toLowerCase(), version)
+    })
   }
 
-  const individualVersions = await fetchVersionsIndividually({
-    provider,
-    lensAddress,
-    addresses: toFetch
-  })
-  toFetch.forEach((address, idx) => {
-    const version = individualVersions[idx]
-    if (version == null) return
+  await fillMissingVersionsFromContract(provider, result, toFetch)
+  for (const address of toFetch) {
     const normalized = address.toLowerCase()
+    const version = result.get(normalized) ?? ''
+    if (!isUsableContractVersion(version)) {
+      result.set(normalized, '')
+      continue
+    }
     setCachedVersion(chainId, normalized, version)
-    result.set(normalized, version)
-  })
+  }
 
   return result
+}
+
+/**
+ * Silo Lens calls VERSION() and replaces a revert with "legacy".
+ * Read VERSION() and version() from the contract when that happens.
+ */
+async function fillMissingVersionsFromContract(
+  provider: ethers.Provider,
+  result: Map<string, string>,
+  addresses: string[]
+): Promise<void> {
+  const missing = addresses.filter((address) => !isUsableContractVersion(result.get(address.toLowerCase())))
+  if (missing.length === 0) return
+
+  const calls = missing.flatMap((address) =>
+    (['VERSION', 'version'] as const).map((functionName) =>
+      buildReadMulticallCall<string>({
+        target: address,
+        abi: versionedAbi,
+        functionName,
+        allowFailure: true,
+        decodeResult: (value) => String(value ?? '')
+      })
+    )
+  )
+
+  let decoded: (string | null)[]
+  try {
+    decoded = await executeReadMulticall<string>(provider, calls, {
+      debugLabel: 'contractVersion'
+    })
+  } catch (err) {
+    console.warn('Failed to read contract version:', err)
+    return
+  }
+
+  missing.forEach((address, index) => {
+    const lensVersion = result.get(address.toLowerCase()) ?? ''
+    const directVersion = preferContractVersion(
+      decoded[index * 2] ?? '',
+      decoded[index * 2 + 1] ?? ''
+    )
+    const version = preferContractVersion(lensVersion, directVersion)
+    if (version) result.set(address.toLowerCase(), version)
+  })
 }
 
 const getVersionAbi = [

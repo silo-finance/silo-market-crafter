@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.4] - 2026-12-18
+### Updated
+- Default Custom Method Oracle price decimals to 18, and use a stepped slider up to 36 when the oracle implementation is 4.31.0 or newer.
+### Fixed
+- Read the Silo implementation version from the contract when Silo Lens has none, and keep that version after the repository lookup finishes.
+
 ## [0.41.3] - 2026-12-16
 ### Fixed
 - Show Verify Market configuration immediately and read the Silo implementation from the deployment transaction on every supported network, falling back to a pasted transaction hash when history is unavailable.
