@@ -11,6 +11,10 @@ import customMethodOracleFactoryAbi from '@/abis/oracle/CustomMethodOracleFactor
 import supraSValueOracleFactoryAbi from '@/abis/oracle/ISupraSValueOracleFactory.json'
 import flatPriceOracleFactoryAbi from '@/abis/oracle/FlatPriceOracleFactory.json'
 import { convertWizardTo18Decimals } from '@/utils/verification/normalization'
+import {
+  CUSTOM_METHOD_PRICE_DECIMALS_EXTENDED_MAX,
+  CUSTOM_METHOD_PRICE_DECIMALS_MIN
+} from '@/utils/customMethodPriceDecimals'
 import { getAbi } from '@/utils/abiArtifact'
 
 const deployerAbi = getAbi(deployerArtifact)
@@ -321,8 +325,14 @@ export function prepareDeployArgs(
         throw new Error('Custom Method oracle call selector is invalid. Please test method in Oracle Configuration (Step 3).')
       }
       const priceDecimals = Number(customMethod.priceDecimals)
-      if (!Number.isInteger(priceDecimals) || priceDecimals < 6 || priceDecimals > 18) {
-        throw new Error('Custom Method oracle price decimals must be an integer between 6 and 18.')
+      if (
+        !Number.isInteger(priceDecimals) ||
+        priceDecimals < CUSTOM_METHOD_PRICE_DECIMALS_MIN ||
+        priceDecimals > CUSTOM_METHOD_PRICE_DECIMALS_EXTENDED_MAX
+      ) {
+        throw new Error(
+          `Custom Method oracle price decimals must be an integer between ${CUSTOM_METHOD_PRICE_DECIMALS_MIN} and ${CUSTOM_METHOD_PRICE_DECIMALS_EXTENDED_MAX}.`
+        )
       }
       const configTuple = [
         baseToken,
