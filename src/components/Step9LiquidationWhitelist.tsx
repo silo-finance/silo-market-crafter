@@ -11,6 +11,9 @@ import { getNativeTokenSymbol } from '@/utils/networks'
 import {
   fetchLiveTrustedLiquidators,
   getStaticTrustedLiquidators,
+  LIQUIDATION_BOT_LABEL,
+  LIQUIDATION_BOT_MAINNET_FALLBACK_LABEL,
+  replaceStaleLiquidationBot,
   type TrustedLiquidator
 } from '@/config/liquidationDefaults'
 
@@ -119,6 +122,24 @@ export default function Step9LiquidationWhitelist() {
     trustedDefaults,
     wizardData.liquidationWhitelistEnabled,
     wizardData.permissionedLiquidators.length
+  ])
+
+  useEffect(() => {
+    if (!liveDefaultsResolved) return
+    const liveBot = liveDefaults.find(
+      item =>
+        item.label === LIQUIDATION_BOT_LABEL ||
+        item.label === LIQUIDATION_BOT_MAINNET_FALLBACK_LABEL
+    )
+    if (!liveBot) return
+    const next = replaceStaleLiquidationBot(wizardData.permissionedLiquidators, liveBot.address)
+    if (next === wizardData.permissionedLiquidators) return
+    setPermissionedLiquidators(next)
+  }, [
+    liveDefaults,
+    liveDefaultsResolved,
+    setPermissionedLiquidators,
+    wizardData.permissionedLiquidators
   ])
 
   useEffect(() => {

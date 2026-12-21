@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.5] - 2026-12-21
+### Updated
+- Fetch the liquidation bot wallet live from silo-contracts-v3 chain addresses, with a mainnet fallback when the current network has no bot address.
+
 ## [0.41.4] - 2026-12-18
 ### Updated
 - Default Custom Method Oracle price decimals to 18, and use a stepped slider up to 36 when the oracle implementation is 4.31.0 or newer.
